@@ -50,7 +50,7 @@ description: >
 |------|-----|-------|
 | `TextBlkItem._auto_font_adjust` | `ui/textitem.py:122` (init: `pcfg.let_fntsize_flag != 1`) | разрешает авто-изменение размера. `FlowTextBlkItem` переопределяет: `True` при создании/resize, `False` после ручного изменения шрифта (flow_textitem.py:214) |
 | `TextBlkItem._font_size_locked` | `textitem.py:127` | «замок» размера (контекстное меню) — блокирует любые авто-изменения |
-| `FontAutoAdjuster._auto_grow_enabled` | `font_auto_adjuster.py:40` | разрешает grow (~90% заполнения); временно гасится при init-shrink и бинарном поиске (text_layout_manager.py:205–208, drawing_commands.py:154–157) |
+| `FontAutoAdjuster._auto_grow_enabled` | `font_auto_adjuster.py:52` | разрешает grow (~90% заполнения); временно гасится при init-shrink и бинарном поиске (text_layout_manager.py:205–208, drawing_commands.py:154–157) |
 | `TextLayoutManager.auto_textlayout_flag` | `text_layout_manager.py:73` | живёт только во время postprocess после pipeline: ставится `mainwindow.py:1297–1298` (`let_autolayout_flag and (enable_detect or enable_translate)`), сбрасывается `mainwindow.py:1311` |
 
 Важно: при `setFontSize` (ручное изменение) `_auto_font_adjust` гасится в `False` (textitem.py:2074–2076; flow_textitem.py:710–712),
@@ -58,7 +58,13 @@ description: >
 
 ## Ядро: `FontAutoAdjuster` (ui/font_auto_adjuster.py)
 
-Конструктор: `__init__(layout, document, log, change_font_size, get_points, sync_font)` (строка 33).
+Конструктор: `__init__(owner, log, change_font_size, get_points, sync_font)` (строка 43).
+`owner` — сам блок (TextBlkItem / FlowTextBlkItem), хранится как `weakref`; layout и документ
+**не кэшируются**, а резолвятся лениво через `adjuster.layout` / `adjuster.document` (58, 69) на
+каждый shrink/grow, потому что `setVertical()` ставит новый layout через `doc.setDocumentLayout()`
+и Qt удаляет прежний — кэш превращается в висячий C++ wrapper и `reLayout()` падает с
+`RuntimeError: wrapped C/C++ object of type ...Layout has been deleted` (error29).
+`_usable_layout()` (79) дополнительно пропускает проход (возвращает False), если layout мёртв / не horizontal / документ пуст.
 Каббэки инжектятся владельцем (TextBlkItem / FlowTextBlkItem):
 - `change_font_size(factor)` → у TextBlkItem `setRelFontSize(factor)` (textitem.py:759–766), у Flow `scaleFontSizes(factor)` (flow_textitem.py:470–480) — пропорционально масштабирует ВСЕ диапазоны, сохраняет per-selection размеры пользователя;
 - `get_points()` → контрольные точки flow-границы (у плоских `([], [])` — textitem.py:753);
@@ -66,8 +72,8 @@ description: >
 
 | Метод | Строка | Алгоритм |
 |-------|--------|----------|
-| `shrink()` | 44 | итеративно (≤20) уменьшает, пока текст не влез в target h/w; `factor = min(0.9, target/actual*0.95)` (101–107); пол на `MIN_FONT_SIZE_PT = 5.0` (14, 129–131); при успехе `sync_font()` (134–136); возвращает `bool applied` |
-| `grow()` | 139 | итеративно (≤20) увеличивает, пока текст не займёт ≥90% высоты; `factor = min(1.08, height_factor, width_factor)` (198–203); стоп при переполнении ширины (190–194); **вызывать только если shrink не применился** |
+| `shrink()` | 108 | итеративно (≤20) уменьшает, пока текст не влез в target h/w; `factor = min(0.9, target/actual*0.95)` (101–107); пол на `MIN_FONT_SIZE_PT = 5.0` (14, 129–131); при успехе `sync_font()` (134–136); возвращает `bool applied` |
+| `grow()` | 198 | итеративно (≤20) увеличивает, пока текст не займёт ≥90% высоты; `factor = min(1.08, height_factor, width_factor)` (198–203); стоп при переполнении ширины (190–194); **вызывать только если shrink не применился** |
 
 Сигналов сам класс не издает — результат уходит через каббэки → reLayout → `size_enlarged` / `docSizeChanged`.
 
@@ -143,7 +149,7 @@ description: >
 
 ## Защита от рекурсии и осцилляций
 
-- `FontAutoAdjuster._internal_font_change` (font_auto_adjuster.py:41): True во время `_change_font_size` (121–125, 207–211) и в кабеляках владельцев (textitem.py:762–766; flow_textitem.py:476–480; drawing_commands.py:175–179). Проверяется в `setFontSize` (textitem.py:2074; flow_textitem.py:710–712): внутренние изменения от shrink/grow НЕ гасят `_auto_font_adjust` и НЕ помечают размер как «user».
+- `FontAutoAdjuster._internal_font_change` (font_auto_adjuster.py:53): True во время `_change_font_size` (121–125, 207–211) и в кабеляках владельцев (textitem.py:762–766; flow_textitem.py:476–480; drawing_commands.py:175–179). Проверяется в `setFontSize` (textitem.py:2074; flow_textitem.py:710–712): внутренние изменения от shrink/grow НЕ гасят `_auto_font_adjust` и НЕ помечают размер как «user».
 - Re-entrancy-гард `_auto_adjusting` (textitem.py:129, проверка 792–794): обрывает цикл shrink/grow → `setRelFontSize` → `setFontSize` → `squeezeBoundingRect` → `set_size` → `_auto_adjust_font`.
 - Re-entrancy-гард `_updating_flow` (flow_textitem.py:205, проверка 507–512): сигналы от reLayout внутри grow/shrink не вызывают рекурсивно `_update_flow_layout`.
 - «grow только если shrink НЕ применился» (textitem.py:838–840; flow_textitem.py:573–576).

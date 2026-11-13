@@ -722,6 +722,40 @@ class TextEditListScrollArea(QScrollArea):
         pairwidget.e_source.setVisible(self.source_visible)
         pairwidget.setVisible(True)
 
+    def _is_current_widget(self, widget) -> bool:
+        """True if widget still lives in pairwidget_list (identity check only).
+
+        An anchor kept after its widget was removed from the list (removeWidget
+        with remove_checked=False, or a delete/undo round trip) carries a stale
+        .idx, which silently shifts Shift-ranges.
+        """
+        if widget is None:
+            return False
+        return any(pw is widget for pw in self.pairwidget_list)
+
+    def _sync_anchor(self):
+        """Enforce: sel_anchor_widget is not None IFF checked_list is non-empty.
+
+        Every path that mutates checked_list must end with this call.  A None
+        anchor with a live selection crashed the Shift-range branch of
+        on_widget_checkstate_changed (error29: "'NoneType' object has no attribute
+        'idx'") — set_selected_list cleared the anchor unconditionally and only
+        re-set it from `to_add`, so any canvas selection that added nothing new
+        (same set re-sent, or a subset of the panel selection) left it dangling.
+        Keeping an anchor that is no longer selected is the same bug in another
+        form, hence both cases are re-anchored here.
+        """
+        cl = self.checked_list
+        anchor = self.sel_anchor_widget
+        if anchor is not None and (anchor not in cl or not self._is_current_widget(anchor)):
+            anchor = None
+        if not cl:
+            anchor = None
+        elif anchor is None:
+            # checked_list is kept sorted by idx, so this is the lowest row.
+            anchor = cl[0]
+        self.sel_anchor_widget = anchor
+
     def on_widget_checkstate_changed(self, pwc: TransPairWidget, shift_pressed: bool, ctrl_pressed: bool):
         if self.drag is not None:
             return
@@ -741,11 +775,17 @@ class TextEditListScrollArea(QScrollArea):
             if num_sel == 0:
                 new_check_list.append(idx)
             else:
-                tgt_w = self.pairwidget_list[idx]
+                tgt_w = pwc
                 if ctrl_pressed:
                     sel_min, sel_max = min(old_idx_list[0], tgt_w.idx), max(old_idx_list[-1], tgt_w.idx)
                 else:
-                    sel_min, sel_max = min(self.sel_anchor_widget.idx, tgt_w.idx), max(self.sel_anchor_widget.idx, tgt_w.idx)
+                    # A1 belt-and-braces: _sync_anchor() keeps the anchor alive, but
+                    # a Shift-click must never raise even if some future path
+                    # nulls it — fall back to the clicked row (range = that row).
+                    anchor = self.sel_anchor_widget if self.sel_anchor_widget is not None else pwc
+                    sel_min, sel_max = min(anchor.idx, tgt_w.idx), max(anchor.idx, tgt_w.idx)
+                sel_max = min(sel_max, len(self.pairwidget_list) - 1)
+                sel_min = max(sel_min, 0)
                 new_check_list = list(range(sel_min, sel_max + 1))
         elif ctrl_pressed:
             new_check_set = set(old_idx_list)
@@ -758,7 +798,7 @@ class TextEditListScrollArea(QScrollArea):
             new_check_list = list(new_check_set)
             new_check_list.sort()
             if checked:
-                self.sel_anchor_widget = self.pairwidget_list[idx]
+                self.sel_anchor_widget = pwc
         else:
             if num_sel > 2:
                 if idx in old_idx_set:
@@ -782,11 +822,8 @@ class TextEditListScrollArea(QScrollArea):
                 pw._set_checked_state(True)
             self.checked_list.append(pw)
             
-        num_new = len(new_check_list)
-        if num_new == 0:
-            self.sel_anchor_widget = None
-        elif num_new == 1 or self.sel_anchor_widget is None:
-            self.sel_anchor_widget = self.checked_list[0]
+        # A2: single place that re-establishes the anchor invariant.
+        self._sync_anchor()
         if check_changed:
             self.selection_changed.emit()
             if pwc.checked:
@@ -798,21 +835,29 @@ class TextEditListScrollArea(QScrollArea):
         old_sel_set, new_sel_set = set([pw.idx for pw in self.checked_list]), set(selection_indices)
         to_remove = old_sel_set.difference(new_sel_set)
         to_add = new_sel_set.difference(old_sel_set)
-        self.sel_anchor_widget = None
+        # NOTE: the anchor is NOT cleared here and re-picked from `to_add` —
+        # `to_add` is empty whenever the incoming selection adds nothing new, and
+        # `set` order made the pick nondeterministic.  _sync_anchor() below keeps
+        # the current anchor while it stays selected, and otherwise re-anchors to
+        # checked_list[0] (lowest row).
 
-        for idx in to_remove:
+        for idx in sorted(to_remove, reverse=True):
             if 0 <= idx < len(self.pairwidget_list):
                 pw = self.pairwidget_list[idx]
                 pw._set_checked_state(False)
                 self.checked_list.remove(pw)
 
-        for ii, idx in enumerate(to_add):
+        for idx in sorted(to_add):
             if 0 <= idx < len(self.pairwidget_list):
                 pw = self.pairwidget_list[idx]
                 pw._set_checked_state(True)
                 self.checked_list.append(pw)
-                if ii == 0:
-                    self.sel_anchor_widget = pw
+
+        self._sync_anchor()
+        if self.checked_list:
+            # checked_list is rebuilt by append order above; keep it sorted by idx
+            # (same convention as block_manager.update_textblk_item_idx).
+            self.checked_list.sort(key=lambda pw: pw.idx)
 
     def clearAllSelected(self, emit_signal=True):
         self.sel_anchor_widget = None
@@ -820,6 +865,7 @@ class TextEditListScrollArea(QScrollArea):
             for w in self.checked_list:
                 w._set_checked_state(False)
             self.checked_list.clear()
+            self._sync_anchor()
             if emit_signal:
                 self.selection_changed.emit()
 
@@ -832,6 +878,11 @@ class TextEditListScrollArea(QScrollArea):
                 widget._set_checked_state(False)
                 self.checked_list.remove(widget)
         self.vlayout.removeWidget(widget)
+        # The removed widget is gone from pairwidget_list, so an anchor (or a
+        # checked entry) still pointing at it must not survive — with
+        # remove_checked=False nothing above touched the state at all.
+        self.checked_list[:] = [pw for pw in self.checked_list if pw is not widget]
+        self._sync_anchor()
     
     def focusOutEvent(self, e: QFocusEvent) -> None:
         self.focus_out.emit()

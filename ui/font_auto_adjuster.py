@@ -6,6 +6,7 @@ Owns _auto_grow_enabled and _internal_font_change flags.
 """
 
 import logging
+import weakref
 from typing import Callable, List, Tuple
 
 from qtpy.QtCore import QPointF
@@ -20,8 +21,17 @@ class FontAutoAdjuster:
     """Iteratively adjusts font size so text fits within boundary control points.
 
     Args:
-        layout: The HorizontalTextDocumentLayout instance.
-        document: QTextDocument instance.
+        owner: The text block item that owns this adjuster (TextBlkItem /
+            FlowTextBlkItem).  Layout and document are resolved LAZILY through it
+            on every shrink/grow — they must NOT be cached: TextBlkItem.setVertical()
+            installs a fresh layout with doc.setDocumentLayout(), and Qt deletes the
+            previous one (it is a child of the document).  A cached reference then
+            becomes a dangling C++ wrapper: the layout's geometry fields
+            (shrink_height / available_height / max_*) are plain Python attributes,
+            so the adjuster silently works on stale numbers until the first real C++
+            call inside reLayout() raises
+            "RuntimeError: wrapped C/C++ object of type ...Layout has been deleted"
+            (error29).
         log: Logging callback (msg: str, level: int = logging.DEBUG).
         change_font_size: Callable that applies a relative font size change.
             Signature: change_font_size(factor: float) -> None
@@ -30,15 +40,70 @@ class FontAutoAdjuster:
         sync_font: Callable invoked after font size changes to sync fontformat/blk.
     """
 
-    def __init__(self, layout, document, log, change_font_size, get_points, sync_font):
-        self._layout = layout
-        self._document = document
+    def __init__(self, owner, log, change_font_size, get_points, sync_font):
+        # Weak reference on purpose: the adjuster already holds bound methods of
+        # the owner (change_font_size & co.), so an owner<->adjuster cycle exists
+        # either way; a weakref at least keeps the C++ item collectable.
+        self._owner_ref = weakref.ref(owner)
         self._log = log
         self._change_font_size = change_font_size
         self._get_points = get_points
         self._sync_font = sync_font
         self._auto_grow_enabled: bool = True
         self._internal_font_change: bool = False
+
+    # ── Lazy resolution of the item's layout / document ──────
+
+    @property
+    def layout(self):
+        """The owner's CURRENT layout, or None (owner gone / item deleted)."""
+        owner = self._owner_ref()
+        if owner is None:
+            return None
+        try:
+            return getattr(owner, "layout", None)
+        except RuntimeError:
+            return None
+
+    @property
+    def document(self):
+        """The owner's CURRENT QTextDocument, or None (owner gone / deleted)."""
+        owner = self._owner_ref()
+        if owner is None:
+            return None
+        try:
+            return owner.document()
+        except RuntimeError:
+            return None
+
+    def _usable_layout(self, op: str):
+        """Resolve the layout this adjuster may safely operate on (None => skip).
+
+        Skipping (never raising) is the point: a layout replaced — and C++
+        deleted — by setVertical() must degrade to "no auto-adjust" instead of
+        crashing the panel operation that triggered the re-layout.
+        """
+        layout = self.layout
+        if layout is None:
+            self._log("%s: layout is None, SKIP" % op)
+            return None
+        try:
+            # Cheapest real C++ touch: raises RuntimeError if the wrapper is dead.
+            layout.document()
+        except RuntimeError:
+            self._log("%s: layout C++ object was deleted (stale reference), SKIP" % op)
+            return None
+        if not isinstance(layout, HorizontalTextDocumentLayout):
+            self._log("%s: not horizontal layout, SKIP" % op)
+            return None
+        document = self.document
+        if document is None:
+            self._log("%s: document is None, SKIP" % op)
+            return None
+        if not document.toPlainText().strip():
+            self._log("%s: empty text, SKIP" % op)
+            return None
+        return layout
 
     def shrink(self) -> bool:
         """Iteratively reduce font size until text fits or reaches MIN_FONT_SIZE_PT.
@@ -47,16 +112,10 @@ class FontAutoAdjuster:
         Before each iteration, resets layout.available_height/max_height to target
         values because reLayout() expands them when text overflows.
         """
-        layout = self._layout
+        layout = self._usable_layout("_auto_shrink_font")
         if layout is None:
-            self._log("_auto_shrink_font: layout is None, SKIP")
             return False
-        if not isinstance(layout, HorizontalTextDocumentLayout):
-            self._log("_auto_shrink_font: not horizontal layout, SKIP")
-            return False
-        if not self._document.toPlainText().strip():
-            self._log("_auto_shrink_font: empty text, SKIP")
-            return False
+        document = self.document
 
         min_font = layout.max_font_size()
         if min_font <= MIN_FONT_SIZE_PT:
@@ -90,7 +149,7 @@ class FontAutoAdjuster:
             return False
 
         applied = False
-        doc_margin = self._document.documentMargin()
+        doc_margin = document.documentMargin()
         for iteration in range(1, 21):
             if applied:
                 layout.available_height = target_height
@@ -143,16 +202,10 @@ class FontAutoAdjuster:
         indicate font is at max width, and caps grow factor to prevent
         width overflow.
         """
-        layout = self._layout
+        layout = self._usable_layout("_auto_grow_font")
         if layout is None:
-            self._log("_auto_grow_font: layout is None, SKIP")
             return False
-        if not isinstance(layout, HorizontalTextDocumentLayout):
-            self._log("_auto_grow_font: not horizontal layout, SKIP")
-            return False
-        if not self._document.toPlainText().strip():
-            self._log("_auto_grow_font: empty text, SKIP")
-            return False
+        document = self.document
 
         left_pts, right_pts = self._get_points()
         if left_pts and right_pts:
@@ -176,7 +229,7 @@ class FontAutoAdjuster:
                      (text_extent, target_height, text_width, target_width))
 
         applied = False
-        doc_margin = self._document.documentMargin()
+        doc_margin = document.documentMargin()
         for iteration in range(20):
             layout.available_height = target_height
             layout.max_height = target_height + doc_margin * 2

@@ -254,8 +254,7 @@ class FlowTextBlkItem(TextBlkItem):
                 self._init_points_from_rect(rect)
 
         self.font_adjuster = FontAutoAdjuster(
-            layout=self.layout,
-            document=self.document(),
+            self,
             log=self._log,
             change_font_size=self._font_adjuster_change_size,
             get_points=lambda: (self._left_points, self._right_points),

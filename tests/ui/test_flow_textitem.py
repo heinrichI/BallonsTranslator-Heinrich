@@ -1185,7 +1185,8 @@ class TestLargeFontNoOverflow:
         scene.addItem(item)
 
         # Run binary search to find optimal font size
-        optimal = item.font_adjuster._layout  # layout ref
+        # Adjuster must always point at the item's LIVE layout (never a cached one)
+        assert item.font_adjuster.layout is item.layout
         target_w, target_h = 305.0, 92.0
         optimal_size = 12.0  # fallback
         # Use _find_best_font_size if available

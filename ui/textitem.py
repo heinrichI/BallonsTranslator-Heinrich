@@ -718,6 +718,10 @@ class TextBlkItem(QGraphicsTextItem):
         
         self.layout = layout
         doc.setDocumentLayout(layout)
+        # NOTE: setDocumentLayout() deletes the previous layout (it is a child of
+        # doc).  FontAutoAdjuster resolves item.layout lazily, so it does not need
+        # to be re-targeted here — a cached layout reference would dangle and
+        # reLayout() would raise "wrapped C/C++ object ... has been deleted" (error29).
         layout.size_enlarged.connect(self.on_document_enlarged)
         layout.documentSizeChanged.connect(self.docSizeChanged)
         
@@ -758,8 +762,7 @@ class TextBlkItem(QGraphicsTextItem):
         """
         if self.font_adjuster is None:
             self.font_adjuster = FontAutoAdjuster(
-                layout=self.layout,
-                document=self.document(),
+                self,
                 log=self._log,
                 change_font_size=self._font_adjuster_change_size,
                 get_points=lambda: ([], []),  # plain block: no flow points
