@@ -9,7 +9,7 @@ from transformers import AutoProcessor, AutoModelForImageTextToText
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from .base import OCRBase, register_OCR, DEFAULT_DEVICE, DEVICE_SELECTOR, TextBlock
-from modules.ocr.utils import is_garbage_text
+from modules.ocr.utils import is_garbage_text, get_min_pixels, image_pixel_budget
 
 # Local model directory where prepare_local_files will download files
 LOCAL_MODEL_DIR = r"data/models/paddle_ocr_vl_15"
@@ -149,10 +149,8 @@ class PaddleOCRVL15(OCRBase):
             pil_img = pil_img.resize((orig_w * 2, orig_h * 2), resample_filter)
 
         max_pixels = self.MAX_PIXELS.get(task, 1280 * 28 * 28)
-        default_min_pixels = self.processor.image_processor.size.get(
-            "shortest_edge",
-            self.processor.image_processor.size.get("min_pixels", 112896)
-        )
+        img_proc = self.processor.image_processor
+        default_min_pixels = get_min_pixels(img_proc, 112896)
 
         messages = [
             {
@@ -175,7 +173,9 @@ class PaddleOCRVL15(OCRBase):
             )
 
         # Step 2: call processor with text + image to produce pixel_values + input_ids
-        with warnings.catch_warnings():
+        # бюджет пикселей — атрибутами процессора: size= у PaddleOCRVLImageProcessor
+        # в ресейзе не участвует (modules/ocr/utils/paddle_vl_pixels.py)
+        with warnings.catch_warnings(), image_pixel_budget(img_proc, default_min_pixels, max_pixels):
             warnings.filterwarnings("ignore")
             inputs = self.processor(
                 text=[text],

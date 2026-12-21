@@ -10,7 +10,7 @@ from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from .base import OCRBase, register_OCR, DEFAULT_DEVICE, DEVICE_SELECTOR, TextBlock
 from modules.ocr.mit48px_ctc import OCR48pxCTC
-from modules.ocr.utils import is_garbage_text
+from modules.ocr.utils import is_garbage_text, get_min_pixels, image_pixel_budget
 from utils.textblock import collect_textblock_regions
 
 LOCAL_MODEL_DIR = r"data/models/paddle_ocr_vl_16"
@@ -178,10 +178,8 @@ class PaddleOCRVL16Color(OCRBase):
             pil_img = pil_img.resize((orig_w * 2, orig_h * 2), resample_filter)
 
         max_pixels = self.MAX_PIXELS.get(task, 1280 * 28 * 28)
-        min_pixels = self.processor.image_processor.size.get(
-            "shortest_edge",
-            self.processor.image_processor.size.get("min_pixels", 112896)
-        )
+        img_proc = self.processor.image_processor
+        min_pixels = get_min_pixels(img_proc, 112896)
 
         messages = [
             {
@@ -193,7 +191,9 @@ class PaddleOCRVL16Color(OCRBase):
             }
         ]
 
-        with warnings.catch_warnings():
+        # бюджет пикселей выставляется атрибутами процессора: size=/images_kwargs=
+        # у PaddleOCRVLImageProcessor в ресейзе не участвуют (modules/ocr/utils/paddle_vl_pixels.py)
+        with warnings.catch_warnings(), image_pixel_budget(img_proc, min_pixels, max_pixels):
             warnings.filterwarnings("ignore")
             inputs = self.processor.apply_chat_template(
                 messages,
